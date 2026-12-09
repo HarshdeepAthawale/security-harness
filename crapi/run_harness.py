@@ -5,16 +5,17 @@
     python crapi/run_harness.py --llm   # also ask the model for hypotheses (LLM_PROVIDER=ollama|openrouter)
 
 What it does: logs in twice as each test user (the second login is the
-"fresh" credential the judge replays with), gives the broker those tokens
-through the environment only, signs a scope contract that allows nothing but
-GET on the order endpoint, then lets the kernel, broker, judge and Brains find
-and prove any IDOR/BOLA. The tokens are never printed or written anywhere.
+"fresh" credential the judge replays with), hands those tokens straight to the
+broker's credential store (bound to the crAPI origin), signs a scope contract
+that allows nothing but GET on the order endpoint, then lets the kernel,
+broker, judge and Brains find and prove any IDOR/BOLA. The tokens are never
+printed or written anywhere; the broker's signed ledger stores redacted
+exchanges in crapi/broker-ledger/.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -24,8 +25,7 @@ sys.path.insert(0, str(HERE.parent))
 
 from brains.adapter import IdorBrains                       # noqa: E402
 from brains.coverage import format_coverage                 # noqa: E402
-from broker.src.kernel_broker import KernelBroker           # noqa: E402
-from broker.src.scope import ScopePolicy, ScopeValidator   # noqa: E402
+from broker.src.harness import PROBE_IDENTITY, build_kernel_broker   # noqa: E402
 from crapi import seed                                      # noqa: E402
 from judge.idor import IdorJudge                            # noqa: E402
 from kernel.db import connect_and_init                      # noqa: E402
@@ -39,18 +39,19 @@ USERS = seed.USERS
 DEFAULT_SPEC = HERE / "upstream" / "openapi-spec" / "crapi-openapi-spec.json"
 
 
-def credentials_and_identities(env: dict) -> list[dict]:
-    """Log in twice per user. Tokens go into the environment for the broker."""
-    identities = []
+def credentials_and_identities(env: dict) -> tuple[list[dict], dict[str, str]]:
+    """Log in twice per user. Returns the kernel's identity rows (handles only)
+    and the tokens, which go only to the broker's in-memory credential store."""
+    identities, tokens = [], {}
     for user in USERS:
         role = "victim" if user == USERS[0] else "attacker"
-        for label, kind in ((user, "normal"), (user + "_fresh", "fresh")):
+        for label in (user, user + "_fresh"):
             token = seed.login(env[f"{user.upper()}_EMAIL"], env[f"{user.upper()}_PASSWORD"])
             if token is None:
                 raise SystemExit(f"could not log in as {user}: run crapi/seed.py first")
-            os.environ["BROKER_SECRET_" + label.upper()] = token
-            identities.append({"label": label, "role": role, "cred_ref": f"env:{label.upper()}"})
-    return identities
+            tokens[label] = token
+            identities.append({"label": label, "role": role, "cred_ref": f"broker:{label}"})
+    return identities, tokens
 
 
 def permission_rules(orders: dict) -> list[dict]:
@@ -79,22 +80,18 @@ def main() -> int:
         print("no test accounts yet: run  python crapi/seed.py  first")
         return 1
 
-    identities = credentials_and_identities(env)
+    identities, tokens = credentials_and_identities(env)
     labels = [i["label"] for i in identities]
 
     contract = Contract(
         run_id=time.strftime("crapi-%Y%m%d-%H%M%S"), target="127.0.0.1", allowed_origins=[ORIGIN],
-        allowed_paths=[ORDER_PREFIX + "/*"], allowed_methods=["GET"], identities=labels, stop_conditions=[],
+        allowed_paths=[ORDER_PREFIX + "/*"], allowed_methods=["GET"], identities=labels + [PROBE_IDENTITY],
+        stop_conditions=[],
         contract_hash="", permission_rules=permission_rules(orders),
         fresh_identity_map={user: user + "_fresh" for user in USERS},
     )
     contract.contract_hash = contract.compute_hash()
 
-    validator = ScopeValidator(ScopePolicy(
-        base_url=ORIGIN, allowed_methods=frozenset({"GET"}), allowed_path_prefixes=(ORDER_PREFIX,),
-        allowed_packs=frozenset({"idor-bola"}), allowed_identities=frozenset(labels),
-        allowed_cidrs=("127.0.0.0/8",),                       # crAPI runs on this machine
-        identity_probe_path="/", identity_probe_marker="crAPI"))
 
     llm = None
     if args.llm:
@@ -118,10 +115,18 @@ def main() -> int:
         Path(str(db_path) + suffix).unlink(missing_ok=True)
     conn = connect_and_init(db_path)
 
+    broker = build_kernel_broker(
+        origin=ORIGIN, bearer_tokens=tokens, allowed_path_prefixes=(ORDER_PREFIX,),
+        ledger_dir=HERE / "broker-ledger", probe_path="/", probe_marker="crAPI",
+        allow_loopback=True)                                   # crAPI runs on this machine
+
     print(f"run {contract.run_id}: {ORIGIN}, GET {ORDER_PREFIX}/<id> only, orders {orders}")
-    result = Orchestrator(conn).run(
-        contract, Budget(max_hunter_calls=20, max_validator_calls=10, max_requests=60),
-        KernelBroker(validator), IdorJudge(), brains, identities=identities)
+    try:
+        result = Orchestrator(conn).run(
+            contract, Budget(max_hunter_calls=20, max_validator_calls=10, max_requests=60),
+            broker, IdorJudge(), brains, identities=identities)
+    finally:
+        broker.close()
 
     print(f"\nstatus: {result.status}" + (f"  ({result.reason})" if result.reason else ""))
     print(result.report or "(no report: the run stopped before the report step)")

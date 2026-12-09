@@ -50,6 +50,7 @@ def test_reopen_verifies_and_continues(paths):
     Ledger(*paths)                                    # still valid
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not meaningful on Windows")
 def test_file_is_private(paths, ledger):
     ledger.append({"x": 1})
     assert stat.S_IMODE(os.stat(paths[0]).st_mode) == 0o600

@@ -483,7 +483,14 @@ def load_credentials(
         mode = p.stat().st_mode
     except OSError as exc:
         raise ConfigError("Cannot read credentials file") from exc
-    if mode & (stat.S_IRWXG | stat.S_IRWXO) and not allow_loose_permissions:
+    # POSIX mode bits only. On Windows os.stat reports every file as 0o666
+    # whatever its ACL, so the check would refuse every credentials file;
+    # protect it with NTFS permissions there instead.
+    if (
+        os.name != "nt"
+        and mode & (stat.S_IRWXG | stat.S_IRWXO)
+        and not allow_loose_permissions
+    ):
         raise ConfigError(
             "Credentials file is readable by group/others; run chmod 600 "
             "(on WSL /mnt/c use --allow-loose-file-perms, or keep the file "

@@ -14,3 +14,4 @@ crapi/.env.local
 crapi/state.json
 crapi/*.db
 crapi/report.md
+crapi/broker-ledger/

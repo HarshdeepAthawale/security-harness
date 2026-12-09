@@ -5,8 +5,7 @@ IDOR bug. Only the target is a stand-in."""
 import pytest
 
 from brains.adapter import IdorBrains
-from broker.src.kernel_broker import KernelBroker
-from broker.src.scope import ScopePolicy, ScopeValidator
+from broker.src.harness import PROBE_IDENTITY, build_kernel_broker
 from judge.idor import IdorJudge
 from kernel.db import connect_and_init
 from kernel.models import Budget, Contract
@@ -37,7 +36,7 @@ def order_app(vulnerable, health="order-test-app", challenge=False):
         if handler.path == "/api/health":
             return reply(handler, 200, {"app": health})
         if challenge:
-            return reply(handler, 403, b"Just a moment... verifying you are human")
+            return reply(handler, 403, b"<html><title>Just a moment...</title>Checking your browser</html>")
         token = (handler.headers.get("Authorization") or "").removeprefix("Bearer ")
         user = TOKENS.get(token)
         order_id = handler.path.rsplit("/", 1)[-1]
@@ -51,35 +50,33 @@ def order_app(vulnerable, health="order-test-app", challenge=False):
     return app
 
 
-@pytest.fixture(autouse=True)
-def credentials(monkeypatch):
-    monkeypatch.setenv("BROKER_SECRET_USER_A", "tok-A-1")
-    monkeypatch.setenv("BROKER_SECRET_USER_A_FRESH", "tok-A-2")
-    monkeypatch.setenv("BROKER_SECRET_USER_B", "tok-B-1")
-    monkeypatch.setenv("BROKER_SECRET_USER_B_FRESH", "tok-B-2")
+BEARER_TOKENS = {"user_A": "tok-A-1", "user_A_fresh": "tok-A-2", "user_B": "tok-B-1", "user_B_fresh": "tok-B-2"}
 
 
 def run(tmp_path, server, *, budget=None):
     contract = Contract(
         run_id="local1", target="127.0.0.1", allowed_origins=[server.origin], allowed_paths=["/api/*"],
-        allowed_methods=["GET"], identities=[i["label"] for i in IDENTITIES], stop_conditions=[], contract_hash="",
+        allowed_methods=["GET"], identities=[i["label"] for i in IDENTITIES] + [PROBE_IDENTITY], stop_conditions=[], contract_hash="",
         permission_rules=[{"identity": i, "method": "GET", "path": p, "decision": d, "source": "app owner's access policy"}
                           for i, p, d in RULES],
         fresh_identity_map={"user_A": "user_A_fresh", "user_B": "user_B_fresh"},
     )
     contract.contract_hash = contract.compute_hash()
 
-    validator = ScopeValidator(ScopePolicy(
-        base_url=server.origin, allowed_methods=frozenset({"GET"}), allowed_path_prefixes=("/api",),
-        allowed_packs=frozenset({"idor-bola"}), allowed_identities=frozenset(i["label"] for i in IDENTITIES),
-        allowed_cidrs=("127.0.0.0/8",), identity_probe_path="/api/health", identity_probe_marker="order-test-app"))
+    broker = build_kernel_broker(
+        origin=server.origin, bearer_tokens=BEARER_TOKENS, allowed_path_prefixes=("/api",),
+        ledger_dir=tmp_path / "broker-ledger", probe_path="/api/health", probe_marker="order-test-app",
+        allow_loopback=True)
 
     brains = IdorBrains([{"method": "GET", "path": "/api/orders/{id}", "auth_required": True}],
                         {"orders": {"user_A": "1001", "user_B": "2002"}}, use_llm=False)
     conn = connect_and_init(tmp_path / "run.db")
-    result = Orchestrator(conn).run(
-        contract, budget or Budget(max_hunter_calls=50, max_validator_calls=10, max_requests=100),
-        KernelBroker(validator), IdorJudge(), brains, identities=IDENTITIES)
+    try:
+        result = Orchestrator(conn).run(
+            contract, budget or Budget(max_hunter_calls=50, max_validator_calls=10, max_requests=100),
+            broker, IdorJudge(), brains, identities=IDENTITIES)
+    finally:
+        broker.close()
     return conn, result
 
 
@@ -135,6 +132,18 @@ def test_the_request_budget_really_limits_traffic(tmp_path):
     assert len(orders) == 3
 
 
+def test_a_target_that_stops_answering_ends_the_run_incomplete(tmp_path):
+    """A network failure must never be recorded as a tested-and-clean unit."""
+    def app(handler):
+        if handler.path == "/api/health":
+            return reply(handler, 200, {"app": "order-test-app"})
+        handler.connection.close()                 # drop the connection, no response
+    with LocalServer(app) as server:
+        conn, result = run(tmp_path, server)
+    assert result.status == "incomplete" and "broker_no_response" in result.reason
+    assert result.findings == []
+
+
 def test_no_credential_is_stored_anywhere_in_the_run_database(tmp_path):
     with LocalServer(order_app(vulnerable=True)) as server:
         conn, result = run(tmp_path, server)
@@ -142,3 +151,6 @@ def test_no_credential_is_stored_anywhere_in_the_run_database(tmp_path):
                     for row in conn.execute(f"SELECT * FROM {table}"))
     for token in TOKENS:
         assert token not in dump
+    ledger = (tmp_path / "broker-ledger" / "ledger.jsonl").read_text(encoding="utf-8")
+    for token in TOKENS:
+        assert token not in ledger                 # nor in the broker's signed ledger

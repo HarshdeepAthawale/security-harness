@@ -337,6 +337,8 @@ class KernelBroker:
         self,
         plan: RequestPlan,
         contract: Contract,
+        *,
+        check_path: bool = True,
     ):
 
         if contract.compute_hash() != contract.contract_hash:
@@ -364,7 +366,7 @@ class KernelBroker:
         if plan.identity not in contract.identities:
             raise BrokerError("contract_identity_violation")
 
-        if not any(
+        if check_path and not any(
             fnmatch.fnmatchcase(plan.path, pattern)
             for pattern in contract.allowed_paths
         ):
@@ -399,9 +401,11 @@ class KernelBroker:
         self,
         plan: RequestPlan,
         contract: Contract,
+        *,
+        check_path: bool = True,
     ):
 
-        self._check_contract(plan, contract)
+        self._check_contract(plan, contract, check_path=check_path)
 
         raw = self._serialize_plan(plan)
 
@@ -437,11 +441,20 @@ class KernelBroker:
                 str(result.get("code", "broker_rejected"))
             )
 
+        if outcome != "response":
+            # No usable response (network failure, timeout, oversized or
+            # encoded body, executor refusal). Returning an entry here would
+            # let the kernel mark the unit "covered" although nothing was
+            # tested, so a target that is down would end as a clean,
+            # complete run. Raise instead: the kernel stops the run as
+            # incomplete and its dispatch log records the attempt.
+            code = result.get("error_code") or "unknown"
+            raise BrokerError(f"broker_no_response:{outcome}:{code}")
+
         status = result.get("status")
 
-        if status is not None:
-            if not isinstance(status, int) or isinstance(status, bool):
-                raise BrokerError("invalid_broker_status")
+        if not isinstance(status, int) or isinstance(status, bool):
+            raise BrokerError("invalid_broker_status")
 
         request_hash = result.get("request_hash")
 
@@ -455,12 +468,6 @@ class KernelBroker:
                 raise BrokerError("invalid_response_digest")
 
         flags = challenge_flags(result)
-
-        if outcome != "response":
-            flags.append(f"broker_outcome:{outcome}")
-
-        if result.get("possibly_delivered"):
-            flags.append("possibly_delivered")
 
         if result.get("ledger") == "complete_not_recorded":
             flags.append("broker_ledger_incomplete")
@@ -530,9 +537,14 @@ class KernelBroker:
         )
 
         try:
+            # The probe path is operator configuration (IdentityProbe plus the
+            # scope's identity_probe_paths), not agent input, so the contract's
+            # path patterns don't apply. Origin, target, method and identity
+            # are still checked against the contract.
             raw, canonical_url = self._prepare_and_validate(
                 probe_plan,
                 contract,
+                check_path=False,
             )
 
         except ScopeViolation:

@@ -1,11 +1,10 @@
 """Real sockets, no mocks: proves connections go to the pinned IP, TLS is
 verified against the HOSTNAME, and the policy gate cannot be forged.
 
-HTTPS tests need broker/tests/certs/localhost-{cert,key}.pem (a cert whose
-SAN is DNS:localhost); they skip if the files are missing."""
+HTTPS tests use a self-signed DNS:localhost certificate generated for the
+test session (local_server.self_signed_localhost_cert)."""
 
 import socket
-from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpcore
@@ -20,11 +19,11 @@ from broker.src.pinned_transport import (
     PinnedNetworkBackend,
     PinnedTransportError,
 )
-from broker.tests.local_server import start_server, stop_server
+from broker.tests.local_server import start_server, stop_server, self_signed_localhost_cert
 
 pytestmark = pytest.mark.asyncio
 
-CERT = Path(__file__).parent / "certs" / "localhost-cert.pem"
+CERT = self_signed_localhost_cert()[0]
 LOOPBACK_OK = DNSGuard(allow_loopback=True)       # tests are the exception
 
 
@@ -37,8 +36,6 @@ def http_server():
 
 @pytest.fixture
 def https_server():
-    if not CERT.exists():
-        pytest.skip("test certificate not present")
     server, thread, url = start_server(use_https=True)
     yield url
     stop_server(server, thread)

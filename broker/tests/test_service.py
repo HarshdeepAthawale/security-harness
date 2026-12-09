@@ -428,6 +428,7 @@ async def test_load_credentials_valid_defaults_to_scope_origin(tmp_path):
     assert c["user_A"].origins == frozenset({"https://target.example.com:443"})
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the permission check is POSIX-only")
 async def test_credentials_with_loose_permissions_refused(tmp_path):
     p = write(tmp_path / "c.json", CRED_FILE, mode=0o644)
     with pytest.raises(ConfigError, match="chmod 600"):

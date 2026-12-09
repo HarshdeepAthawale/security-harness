@@ -240,6 +240,16 @@ class ScopePolicy:
     # Authorized test identities.
     allowed_identities: frozenset[str]
 
+    # Exact paths the target-identity readiness probe (PROJECT.md 7.1) may
+    # GET even though they sit outside allowed_path_prefixes. A target's only
+    # unauthenticated marker page is often "/", and listing "/" as a prefix
+    # would open the whole site to plans. Only plans with pack PROBE_PACK and
+    # method GET may use these, and only the exact path.
+    identity_probe_paths: frozenset[str] = frozenset()
+
+
+PROBE_PACK = "identity-probe"
+
 
 # --------------------------------------------------
 # SCOPE VALIDATOR
@@ -279,6 +289,16 @@ class ScopeValidator:
                 raise ValueError("Invalid path prefix")
 
             canonicalize_path(prefix)
+
+        probe_paths = set()
+        for probe_path in policy.identity_probe_paths:
+            if not isinstance(probe_path, str):
+                raise ValueError("Invalid identity probe path")
+            canonical = canonicalize_path(probe_path)
+            if canonical != probe_path:
+                raise ValueError("Identity probe path must be in canonical form")
+            probe_paths.add(probe_path)
+        self._probe_paths = frozenset(probe_paths)
 
     # --------------------------------------------------
     # METHOD CHECK
@@ -320,6 +340,13 @@ class ScopeValidator:
     def _check_path(self, plan: RequestPlan):
 
         path = canonicalize_path(plan.path)
+
+        if (
+            plan.pack == PROBE_PACK
+            and plan.method == "GET"
+            and plan.path in self._probe_paths
+        ):
+            return
 
         for prefix in self.policy.allowed_path_prefixes:
 

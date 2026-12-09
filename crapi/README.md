@@ -55,8 +55,10 @@ python crapi/run_harness.py
 
 - Scope: **GET only**, on `/workshop/api/shop/orders/<id>` only.
 - Logs in twice per user. The second login is the "fresh" credential the judge
-  replays with. Tokens reach the broker through the environment and are never
-  printed or stored.
+  replays with. Tokens go straight into the broker's in-memory credential
+  store, bound to the crAPI origin, and are never printed or stored. The
+  broker's signed, redacted request log is written to `crapi/broker-ledger/`
+  (gitignored).
 - The judge only confirms a bug when the signed contract says the access is
   forbidden (here: "an order is private to the user who placed it"), both
   users' own orders still work as a control, and the proof replays with the
